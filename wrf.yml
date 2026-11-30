@@ -1,0 +1,100 @@
+name: WRF Derwent test
+
+on:
+  workflow_dispatch:
+    inputs:
+      day:
+        description: "Hobart day to simulate (YYYY-MM-DD)"
+        required: true
+        default: "2026-12-01"
+      run_hours:
+        description: "Hours to run from 11pm the night before (30 covers the whole day)"
+        required: true
+        default: "30"
+
+jobs:
+  wrf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
+          df -h /
+
+      - name: System packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gfortran gcc g++ make m4 csh perl file cmake \
+            libnetcdf-dev libnetcdff-dev netcdf-bin mpich libmpich-dev \
+            libpng-dev zlib1g-dev nco
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # ---- Compiled WRF + WPS (built once, then reused) ----
+      - name: Restore compiled WRF/WPS
+        id: bin
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/wrfbin
+          key: wrfbin-wrf4.6.1-wps4.6.0-noble-v1
+
+      - name: Compile WRF and WPS (first run only, about 45 min)
+        if: steps.bin.outputs.cache-hit != 'true'
+        run: bash scripts/build_wrf.sh
+
+      - name: Save compiled WRF/WPS
+        if: steps.bin.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/wrfbin
+          key: wrfbin-wrf4.6.1-wps4.6.0-noble-v1
+
+      # ---- Terrain / land-use grids (made once per domain layout) ----
+      - name: Restore geography
+        id: geo
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/geo
+          key: geo-${{ hashFiles('config/namelist.wps.template') }}
+
+      - name: Make geography (first run only)
+        if: steps.geo.outputs.cache-hit != 'true'
+        run: bash scripts/make_geo.sh
+
+      - name: Save geography
+        if: steps.geo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/geo
+          key: geo-${{ hashFiles('config/namelist.wps.template') }}
+
+      # ---- The forecast itself ----
+      - name: Run WRF
+        run: bash scripts/run_wrf.sh "${{ inputs.day }}" "${{ inputs.run_hours }}"
+
+      - name: Post-process
+        run: |
+          pip install --quiet netCDF4 numpy matplotlib
+          python scripts/postprocess.py "$HOME/run/wrf" "${{ inputs.day }}" out
+
+      - name: Collect logs
+        if: always()
+        run: |
+          mkdir -p out/logs
+          cp ~/run/wps/*.log out/logs/ 2>/dev/null || true
+          cp ~/run/wrf/rsl.error.0000 out/logs/ 2>/dev/null || true
+          cp ~/build/WRF/compile.log out/logs/wrf_compile.log 2>/dev/null || true
+          cp ~/build/WPS/compile.log out/logs/wps_compile.log 2>/dev/null || true
+          df -h / > out/logs/disk.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wrf-${{ inputs.day }}
+          path: out/
