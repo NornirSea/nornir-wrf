@@ -78,57 +78,44 @@ sed -e "s|__RH__|$RH|" -e "s|__NML__|$NML|" -e "s|__NSL__|$NSL|" \
     "$CFG/namelist.input.template" > namelist.input
 
 NP=$(nproc)
-# Use the MPI launcher that matches the MPI library wrf.exe was linked with.
-# (The runner has both MPICH and Open MPI; the wrong launcher starts separate
-#  single-core copies that overwrite each other's files.)
+# WRF is built for shared memory (OpenMP threads, no MPI): one process using all cores.
+# MPI on this runner kept starting single-core copies that overwrote each other's files.
+ulimit -s unlimited 2>/dev/null || true
+export OMP_NUM_THREADS=$NP OMP_STACKSIZE=1G
 LIBS=$(ldd ./wrf.exe 2>&1 || true)
-echo "--- MPI libraries wrf.exe uses:"; printf '%s\n' "$LIBS" | grep -i -E "mpi|open-pal|open-rte" || true
-echo "--- launchers on this machine:"; ls -l /usr/bin/mpirun* /usr/bin/mpiexec* 2>/dev/null || true
-echo "--- cores: $NP"
+case "$LIBS" in
+  *libmpi*) echo "wrf.exe is still the old MPI build (the cache wasn't refreshed) - stopping"; exit 1 ;;
+esac
+case "$LIBS" in *libgomp*) echo "wrf.exe uses OpenMP threads: OK ($NP cores)" ;;
+  *) echo "Warning: wrf.exe doesn't seem to use OpenMP - it may run on one core" ;; esac
+msgs() { cat "$1" rsl.error.0000 2>/dev/null || true; }   # messages go to the screen or to rsl files
+has()  { grep -q -- "$2" "$1" rsl.error.0000 2>/dev/null; }  # search the files directly (no pipe)
 
-# Try each launcher with real.exe (about a minute) and keep the first one that really
-# splits the work across all the cores. (Guessing from library names failed twice.)
-ntasks() {   # prints X*Y from "Ntasks in X  a , ntasks in Y  b", or 0
-  awk '/Ntasks in X/ && !n {gsub(/,/," "); for(i=1;i<=NF;i++){if($i=="X")x=$(i+1); if($i=="Y")y=$(i+1)}; n=1} END{print (x*y)+0}' rsl.error.0000 2>/dev/null || echo 0
-}
-CANDS=""
-for c in mpiexec.mpich mpirun.mpich mpiexec.hydra mpirun.openmpi mpiexec.openmpi mpiexec mpirun; do
-  P=$(command -v $c 2>/dev/null || true)
-  [ -n "$P" ] || continue
-  R_=$(readlink -f "$P"); case " $CANDS " in *" $R_ "*) continue ;; esac   # skip duplicates (symlinks)
-  CANDS="$CANDS $R_"
+rm -f rsl.* wrfinput_d0* wrfbdy_d01
+./real.exe > real.out 2>&1 || true
+msgs real.out | tail -5
+has real.out "SUCCESS COMPLETE REAL_EM" || { echo "real.exe failed:"; msgs real.out | tail -40; exit 1; }
+for f in wrfinput_d01 wrfinput_d02 wrfinput_d03 wrfbdy_d01; do
+  [ -s "$f" ] || { echo "real.exe didn't make $f"; exit 1; }
 done
-echo "--- launchers to try:$CANDS"
-MPIRUN=""
-for L in $CANDS; do
-  case "$L" in *openmpi*|*orterun*) OPT="--oversubscribe" ;; *) OPT="" ;; esac
-  rm -f rsl.* wrfinput_d0* wrfbdy_d01
-  timeout 900 $L $OPT -np $NP ./real.exe > real.out 2>&1 || true
-  N=$(ntasks)
-  OK=no; grep -q "SUCCESS COMPLETE REAL_EM" rsl.error.0000 2>/dev/null && OK=yes
-  echo "  $L: real.exe ran as $N task(s), finished: $OK"
-  if [ "$N" -eq "$NP" ] && [ "$OK" = yes ]; then MPIRUN="$L $OPT -np $NP"; break; fi
-  [ "$NP" -eq 1 ] && [ "$OK" = yes ] && { MPIRUN="$L -np 1"; break; }
-done
-if [ -z "$MPIRUN" ]; then
-  echo "No launcher ran real.exe on all $NP cores. Last real.exe output:"; tail -20 real.out
-  tail -20 rsl.error.0000 2>/dev/null || true
-  exit 1
-fi
-echo "MPI launcher: $MPIRUN"
-cp rsl.error.0000 real.rsl
+cp real.out real.rsl; [ -f rsl.error.0000 ] && cat rsl.error.0000 >> real.rsl
 
 T0=$(date +%s)
 rm -f rsl.*
-$MPIRUN ./wrf.exe &
+./wrf.exe > wrf.out 2>&1 &
 WPID=$!
-# Fail fast if WRF did not split the work across the cores
-sleep 90
-if [ -f rsl.error.0000 ] && [ "$(ntasks)" -ne "$NP" ] && [ "$NP" -gt 1 ]; then
-  echo "WRF is running as $(ntasks) task(s), not $NP - stopping so we don't waste hours"; kill $WPID; sleep 5; exit 1
+# Check after 2 minutes that it's alive and using every core
+sleep 120
+TILES=$(msgs wrf.out | awk '/NUMBER OF TILES FROM OMP_GET_MAX_THREADS/ && !n {print $NF; n=1}')
+echo "WRF threads: ${TILES:-not reported yet}"
+if ! kill -0 $WPID 2>/dev/null; then
+  has wrf.out "SUCCESS COMPLETE WRF" || { echo "wrf.exe stopped early:"; msgs wrf.out | tail -60; exit 1; }
 fi
-grep -m1 "Ntasks in X" rsl.error.0000 || true
+if [ -n "$TILES" ] && [ "$TILES" -lt "$NP" ] 2>/dev/null; then
+  echo "WRF is using $TILES thread(s), not $NP - stopping so we don't waste hours"; kill $WPID; sleep 5; exit 1
+fi
+msgs wrf.out | grep "Timing for main" | tail -1 || true
 wait $WPID || true
 echo "wrf.exe took $(( ($(date +%s)-T0)/60 )) min on $NP cores"
-grep -q "SUCCESS COMPLETE WRF" rsl.error.0000 || { tail -60 rsl.error.0000; exit 1; }
+has wrf.out "SUCCESS COMPLETE WRF" || { msgs wrf.out | tail -60; exit 1; }
 ls -lh wrfout_d03_* | tail -3
