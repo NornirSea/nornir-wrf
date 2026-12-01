@@ -74,19 +74,34 @@ sed -e "s|__RH__|$RH|" -e "s|__NML__|$NML|" -e "s|__NSL__|$NSL|" \
     "$CFG/namelist.input.template" > namelist.input
 
 NP=$(nproc)
-# Use MPICH's own launcher. The runner also has Open MPI, and its "mpirun" starts
-# 4 separate single-core copies of WRF that overwrite each other's files.
-MPIRUN=$(command -v mpiexec.mpich || command -v mpirun.mpich || echo mpirun)
+# Use the MPI launcher that matches the MPI library wrf.exe was linked with.
+# (The runner has both MPICH and Open MPI; the wrong launcher starts separate
+#  single-core copies that overwrite each other's files.)
+MPILIB=$(ldd ./wrf.exe | grep -i -o -E "libmpi[a-z_]*\.so[.0-9]*|libmpich[a-z_]*\.so[.0-9]*" | head -1)
+echo "wrf.exe MPI library: ${MPILIB:-unknown}"
+if echo "$MPILIB" | grep -qi mpich; then
+  MPIRUN="$(command -v mpiexec.mpich || command -v mpirun.mpich) -np $NP"
+else
+  MPIRUN="$(command -v mpirun.openmpi || command -v mpirun) --oversubscribe -np $NP"
+fi
 echo "MPI launcher: $MPIRUN"
 rm -f rsl.*
-$MPIRUN -np "$NP" ./real.exe || true
+$MPIRUN ./real.exe || true
 grep -m1 "Ntasks in X" rsl.error.0000 || true
 grep -q "SUCCESS COMPLETE REAL_EM" rsl.error.0000 || { tail -40 rsl.error.0000; exit 1; }
 cp rsl.error.0000 real.rsl
 
 T0=$(date +%s)
 rm -f rsl.*
-$MPIRUN -np "$NP" ./wrf.exe || true
+$MPIRUN ./wrf.exe &
+WPID=$!
+# Fail fast if WRF did not split the work across the cores
+sleep 90
+if grep -q "Ntasks in X *1 *, *ntasks in Y *1" rsl.error.0000 2>/dev/null && [ "$NP" -gt 1 ]; then
+  echo "WRF is running on 1 core only - stopping so we don't waste hours"; kill $WPID; sleep 5; exit 1
+fi
+grep -m1 "Ntasks in X" rsl.error.0000 || true
+wait $WPID || true
 echo "wrf.exe took $(( ($(date +%s)-T0)/60 )) min on $NP cores"
 grep -q "SUCCESS COMPLETE WRF" rsl.error.0000 || { tail -60 rsl.error.0000; exit 1; }
 ls -lh wrfout_d03_* | tail -3
