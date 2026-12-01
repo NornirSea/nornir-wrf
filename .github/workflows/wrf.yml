@@ -86,7 +86,8 @@ jobs:
       - name: Run WRF
         run: |
           if [ "${{ inputs.source }}" = "ecmwf" ]; then pip install --quiet numpy ecmwf-opendata eccodes; fi
-          bash scripts/run_wrf.sh "${{ inputs.day }}" "${{ inputs.run_hours }}" "${{ inputs.source }}"
+          set -o pipefail
+          bash scripts/run_wrf.sh "${{ inputs.day }}" "${{ inputs.run_hours }}" "${{ inputs.source }}" 2>&1 | tee ~/run_wrf.log
 
       - name: Post-process
         if: always()
@@ -100,7 +101,8 @@ jobs:
           mkdir -p out/logs
           cp ~/run/wps/*.log out/logs/ 2>/dev/null || true
           cp ~/geo_work/geogrid.log out/logs/ 2>/dev/null || true
-          cp ~/run/wrf/rsl.error.0000 out/logs/ 2>/dev/null || true
+          cp ~/run/wrf/rsl.error.0000 ~/run/wrf/real.rsl ~/run/wrf/real.out ~/run/wrf/namelist.input out/logs/ 2>/dev/null || true
+          cp ~/run_wrf.log out/logs/ 2>/dev/null || true
           cp ~/build/WRF/compile.log out/logs/wrf_compile.log 2>/dev/null || true
           cp ~/build/WPS/compile.log out/logs/wps_compile.log 2>/dev/null || true
           df -h / > out/logs/disk.txt
