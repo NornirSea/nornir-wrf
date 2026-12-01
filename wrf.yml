@@ -1,111 +1,230 @@
 name: WRF Derwent test
+2
 
+3
 on:
+4
   workflow_dispatch:
+5
     inputs:
+6
       day:
+7
         description: "Hobart day to simulate (YYYY-MM-DD)"
+8
         required: true
+9
         default: "2026-12-01"
+10
       source:
+11
         description: "Starting forecast"
+12
         required: true
+13
+
+
         default: "gfs"
+14
         type: choice
+15
         options:
+16
           - gfs
+17
           - ecmwf
+18
       run_hours:
+19
         description: "Hours to run from 11pm the night before (30 covers the whole day)"
+20
         required: true
+21
         default: "30"
+22
 
+23
 jobs:
+24
   wrf:
+25
     runs-on: ubuntu-24.04
-    timeout-minutes: 355
+26
+    timeout-minutes: 340
+27
     steps:
+28
       - uses: actions/checkout@v4
+29
 
+30
       - name: Free disk space
+31
         run: |
+32
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+33
                       /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
+34
           df -h /
+35
 
+36
       - name: System packages
+37
         run: |
+38
           sudo apt-get update -qq
+39
           sudo apt-get install -y -qq gfortran gcc g++ make m4 csh perl file cmake \
+40
             libnetcdf-dev libnetcdff-dev netcdf-bin mpich libmpich-dev \
+41
             libpng-dev zlib1g-dev nco libeccodes-dev
+42
 
+43
       - uses: actions/setup-python@v5
+44
         with:
+45
           python-version: "3.12"
+46
 
+47
       # ---- Compiled WRF + WPS (built once, then reused) ----
+48
       - name: Restore compiled WRF/WPS
+49
         id: bin
+50
         uses: actions/cache/restore@v4
+51
         with:
+52
           path: ~/wrfbin
+53
           key: wrfbin-wrf4.6.1-wps4.6.0-noble-v1
+54
 
+55
       - name: Compile WRF and WPS (first run only, about 45 min)
+56
         if: steps.bin.outputs.cache-hit != 'true'
+57
         run: bash scripts/build_wrf.sh
+58
 
+59
       - name: Save compiled WRF/WPS
+60
         if: steps.bin.outputs.cache-hit != 'true'
+61
         uses: actions/cache/save@v4
+62
         with:
+63
           path: ~/wrfbin
+64
           key: wrfbin-wrf4.6.1-wps4.6.0-noble-v1
+65
 
+66
       # ---- Terrain / land-use grids (made once per domain layout) ----
+67
       - name: Restore geography
+68
         id: geo
+69
         uses: actions/cache/restore@v4
+70
         with:
+71
           path: ~/geo
+72
           key: geo-${{ hashFiles('config/namelist.wps.template') }}
+73
 
+74
       - name: Make geography (first run only)
+75
         if: steps.geo.outputs.cache-hit != 'true'
+76
         run: bash scripts/make_geo.sh
+77
 
+78
       - name: Save geography
+79
         if: steps.geo.outputs.cache-hit != 'true'
+80
         uses: actions/cache/save@v4
+81
         with:
+82
           path: ~/geo
+83
           key: geo-${{ hashFiles('config/namelist.wps.template') }}
+84
 
+85
       # ---- The forecast itself ----
+86
       - name: Run WRF
+87
         run: |
+88
           if [ "${{ inputs.source }}" = "ecmwf" ]; then pip install --quiet numpy ecmwf-opendata eccodes; fi
-          bash scripts/run_wrf.sh "${{ inputs.day }}" "${{ inputs.run_hours }}" "${{ inputs.source }}"
+89
+          set -o pipefail
+90
+          bash scripts/run_wrf.sh "${{ inputs.day }}" "${{ inputs.run_hours }}" "${{ inputs.source }}" 2>&1 | tee ~/run_wrf.log
+91
 
+92
       - name: Post-process
+93
+        if: always()
+94
         run: |
+95
           pip install --quiet netCDF4 numpy matplotlib
+96
           python scripts/postprocess.py "$HOME/run/wrf" "${{ inputs.day }}" out "${{ inputs.source }}"
+97
 
+98
       - name: Collect logs
+99
         if: always()
+100
         run: |
+101
           mkdir -p out/logs
+102
           cp ~/run/wps/*.log out/logs/ 2>/dev/null || true
+103
           cp ~/geo_work/geogrid.log out/logs/ 2>/dev/null || true
-          cp ~/run/wrf/rsl.error.0000 out/logs/ 2>/dev/null || true
+104
+          cp ~/run/wrf/rsl.error.0000 ~/run/wrf/real.rsl ~/run/wrf/real.out ~/run/wrf/namelist.input out/logs/ 2>/dev/null || true
+105
+          cp ~/run_wrf.log out/logs/ 2>/dev/null || true
+106
           cp ~/build/WRF/compile.log out/logs/wrf_compile.log 2>/dev/null || true
+107
           cp ~/build/WPS/compile.log out/logs/wps_compile.log 2>/dev/null || true
+108
           df -h / > out/logs/disk.txt
+109
 
+110
       - uses: actions/upload-artifact@v4
+111
         if: always()
+112
         with:
+113
           name: wrf-${{ inputs.day }}-${{ inputs.source }}
+114
           path: out/
+115
