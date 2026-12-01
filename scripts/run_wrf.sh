@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Run WPS + WRF for one Hobart day, starting from the GFS 12Z run the evening before
-# (12Z = 11pm Hobart in summer). Usage: run_wrf.sh YYYY-MM-DD [run_hours]
+# (12Z = 11pm Hobart in summer). Usage: run_wrf.sh YYYY-MM-DD [run_hours] [gfs|ecmwf]
 set -euo pipefail
 DAY=$1
 RH=${2:-30}
+SRC=${3:-gfs}
 CFG=$GITHUB_WORKSPACE/config
 R=$HOME/run
 rm -rf "$R"; mkdir -p "$R/gfs" "$R/wps" "$R/wrf"
@@ -19,16 +20,7 @@ print(f"START={s.strftime(f)}; END={e.strftime(f)}; GDATE={s:%Y%m%d}; GCYC={s:%H
 print(f"SY={s:%Y}; SM={s:%m}; SD={s:%d}; SH={s:%H}; EY={e:%Y}; EM={e:%m}; ED={e:%d}; EH={e:%H}")
 EOF
 )"
-echo "WRF run $START -> $END (GFS $GDATE ${GCYC}Z)"
-
-# --- GFS 0.25 deg from the NOAA open-data bucket (keeps years of archive) ---
-cd "$R/gfs"
-for ((f=0; f<=RH; f+=3)); do
-  F=$(printf '%03d' $f)
-  URL="https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.${GDATE}/${GCYC}/atmos/gfs.t${GCYC}z.pgrb2.0p25.f${F}"
-  curl -fsS --retry 5 --retry-delay 10 -o "gfs.f${F}" "$URL"
-done
-ls -lh "$R/gfs" | tail -3
+echo "WRF run $START -> $END, starting from ${SRC^^} $GDATE ${GCYC}Z"
 
 # --- WPS ---
 cd "$R/wps"
@@ -36,12 +28,32 @@ cp -r "$HOME/wrfbin/wps/"* .
 cp "$HOME/geo/"geo_em.d0*.nc .
 sed -e "s|__GEOG__|unused|" -e "s|__S__|$START|g" -e "s|__E__|$END|g" \
     "$CFG/namelist.wps.template" > namelist.wps
-./link_grib.csh "$R/gfs/gfs.f"*
-ln -sf ungrib/Variable_Tables/Vtable.GFS Vtable
-./ungrib.exe > ungrib.log 2>&1 || true
-tail -3 ungrib.log
-grep -q "Successful completion of ungrib" ungrib.log || { tail -40 ungrib.log; exit 1; }
-rm -rf "$R/gfs" GRIBFILE.*
+
+if [ "$SRC" = "ecmwf" ]; then
+  # ECMWF IFS open data -> WPS intermediate files directly (no ungrib)
+  python "$GITHUB_WORKSPACE/scripts/ecmwf_to_wps.py" "${GDATE}${GCYC}" "$RH" "$R/wps" 0p25 > ecmwf.log 2>&1 \
+    || { tail -40 ecmwf.log; exit 1; }
+  tail -3 ecmwf.log
+  rm -rf "$R/wps/ecmwf_grib"
+else
+  # GFS 0.25 deg from the NOAA open-data bucket (keeps years of archive)
+  cd "$R/gfs"
+  for ((f=0; f<=RH; f+=3)); do
+    F=$(printf '%03d' $f)
+    URL="https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.${GDATE}/${GCYC}/atmos/gfs.t${GCYC}z.pgrb2.0p25.f${F}"
+    curl -fsS --retry 5 --retry-delay 10 -o "gfs.f${F}" "$URL" || { echo "GFS download failed: $URL"; exit 1; }
+  done
+  ls -lh "$R/gfs" | tail -3
+  cd "$R/wps"
+  ./link_grib.csh "$R/gfs/gfs.f"*
+  ln -sf ungrib/Variable_Tables/Vtable.GFS Vtable
+  ./ungrib.exe > ungrib.log 2>&1 || true
+  tail -3 ungrib.log
+  grep -q "Successful completion of ungrib" ungrib.log || { tail -40 ungrib.log; exit 1; }
+  rm -rf "$R/gfs" GRIBFILE.*
+fi
+
+ls FILE:* | head -3
 ./metgrid.exe > metgrid.log 2>&1 || true
 tail -3 metgrid.log
 grep -q "Successful completion of metgrid" metgrid.log || { tail -40 metgrid.log; exit 1; }
