@@ -23,7 +23,7 @@ on:
 jobs:
   wrf:
     runs-on: ubuntu-24.04
-    timeout-minutes: 355
+    timeout-minutes: 340
     steps:
       - uses: actions/checkout@v4
 
@@ -89,6 +89,7 @@ jobs:
           bash scripts/run_wrf.sh "${{ inputs.day }}" "${{ inputs.run_hours }}" "${{ inputs.source }}"
 
       - name: Post-process
+        if: always()
         run: |
           pip install --quiet netCDF4 numpy matplotlib
           python scripts/postprocess.py "$HOME/run/wrf" "${{ inputs.day }}" out "${{ inputs.source }}"
