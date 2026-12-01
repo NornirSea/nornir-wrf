@@ -74,12 +74,19 @@ sed -e "s|__RH__|$RH|" -e "s|__NML__|$NML|" -e "s|__NSL__|$NSL|" \
     "$CFG/namelist.input.template" > namelist.input
 
 NP=$(nproc)
-mpirun -np "$NP" ./real.exe || true
+# Use MPICH's own launcher. The runner also has Open MPI, and its "mpirun" starts
+# 4 separate single-core copies of WRF that overwrite each other's files.
+MPIRUN=$(command -v mpiexec.mpich || command -v mpirun.mpich || echo mpirun)
+echo "MPI launcher: $MPIRUN"
+rm -f rsl.*
+$MPIRUN -np "$NP" ./real.exe || true
+grep -m1 "Ntasks in X" rsl.error.0000 || true
 grep -q "SUCCESS COMPLETE REAL_EM" rsl.error.0000 || { tail -40 rsl.error.0000; exit 1; }
 cp rsl.error.0000 real.rsl
 
 T0=$(date +%s)
-mpirun -np "$NP" ./wrf.exe || true
+rm -f rsl.*
+$MPIRUN -np "$NP" ./wrf.exe || true
 echo "wrf.exe took $(( ($(date +%s)-T0)/60 )) min on $NP cores"
 grep -q "SUCCESS COMPLETE WRF" rsl.error.0000 || { tail -60 rsl.error.0000; exit 1; }
 ls -lh wrfout_d03_* | tail -3
