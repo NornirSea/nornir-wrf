@@ -19,28 +19,36 @@ ls -l "$NC/include" "$NC/lib"
 export NETCDF=$NC
 export WRFIO_NCD_LARGE_FILE_SUPPORT=1
 
-# --- WRF ---
-echo "=== Building WRF ==="
-git clone -q --depth 1 --branch v4.6.1 --recurse-submodules https://github.com/wrf-model/WRF.git
-cd WRF
-printf '34\n1\n' | ./configure > configure.log 2>&1 || { cat configure.log; exit 1; }
-./compile -j "$NP" em_real > compile.log 2>&1 || true
-if [ ! -x main/wrf.exe ] || [ ! -x main/real.exe ]; then
-  echo "WRF build failed"; grep -n -i -E ' error|Error:' compile.log | head -60; tail -80 compile.log; exit 1
-fi
-cd "$B"
-
 # --- JasPer (GRIB2 decoding for WPS ungrib), static ---
 echo "=== Building JasPer ==="
 curl -fsSL -o jasper.tgz https://github.com/jasper-software/jasper/archive/refs/tags/version-2.0.33.tar.gz
 tar xzf jasper.tgz
 cmake -S jasper-version-2.0.33 -B jasper-build -DCMAKE_INSTALL_PREFIX="$B/jasper" \
   -DCMAKE_BUILD_TYPE=Release -DJAS_ENABLE_SHARED=false -DJAS_ENABLE_OPENGL=false \
-  -DJAS_ENABLE_LIBJPEG=false -DJAS_ENABLE_DOC=false -DJAS_ENABLE_PROGRAMS=false > jasper.log 2>&1
-cmake --build jasper-build -j "$NP" >> jasper.log 2>&1
-cmake --install jasper-build >> jasper.log 2>&1
+  -DJAS_ENABLE_LIBJPEG=false -DJAS_ENABLE_DOC=false -DJAS_ENABLE_PROGRAMS=false \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 > jasper.log 2>&1 || { tail -40 jasper.log; exit 1; }
+cmake --build jasper-build -j "$NP" >> jasper.log 2>&1 || { tail -40 jasper.log; exit 1; }
+cmake --install jasper-build >> jasper.log 2>&1 || { tail -40 jasper.log; exit 1; }
+echo "JasPer OK"
 export JASPERINC=$B/jasper/include
 if [ -d "$B/jasper/lib64" ]; then export JASPERLIB=$B/jasper/lib64; else export JASPERLIB=$B/jasper/lib; fi
+
+# --- WRF ---
+echo "=== Building WRF (about 25 min) ==="
+git clone -q --depth 1 --branch v4.6.1 --recurse-submodules https://github.com/wrf-model/WRF.git
+cd WRF
+printf '34\n1\n' | ./configure > configure.log 2>&1 || { cat configure.log; exit 1; }
+# Ubuntu's MPI compiler wrappers switch on link-time optimisation (-flto), which
+# breaks WRF's static libraries ("undefined reference to __module_optional_input...").
+# Turn it off for everything WRF compiles and links.
+echo "mpif90 wrapper: $(mpif90 -show)"
+sed -i -E 's/^(DM_FC[[:space:]]*=.*)$/\1 -fno-lto/; s/^(DM_CC[[:space:]]*=.*)$/\1 -fno-lto/; s/^(SFC[[:space:]]*=.*)$/\1 -fno-lto/; s/^(SCC[[:space:]]*=.*)$/\1 -fno-lto/; s/^(CCOMP[[:space:]]*=.*)$/\1 -fno-lto/' configure.wrf
+grep -E '^(DM_FC|DM_CC|SFC|SCC|CCOMP)[[:space:]]*=' configure.wrf
+./compile -j "$NP" em_real > compile.log 2>&1 || true
+if [ ! -x main/wrf.exe ] || [ ! -x main/real.exe ]; then
+  echo "WRF build failed"; grep -n -E 'Error:|undefined reference|error:' compile.log | head -40; exit 1
+fi
+cd "$B"
 
 # --- WPS ---
 echo "=== Building WPS ==="
