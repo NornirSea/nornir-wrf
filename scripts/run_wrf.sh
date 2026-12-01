@@ -84,33 +84,38 @@ NP=$(nproc)
 LIBS=$(ldd ./wrf.exe 2>&1 || true)
 echo "--- MPI libraries wrf.exe uses:"; printf '%s\n' "$LIBS" | grep -i -E "mpi|open-pal|open-rte" || true
 echo "--- launchers on this machine:"; ls -l /usr/bin/mpirun* /usr/bin/mpiexec* 2>/dev/null || true
-case "$LIBS" in
-  *libmpich*|*libmpi.so.12*) KIND=mpich ;;
-  *libmpi.so.4*|*open-pal*|*open-rte*) KIND=openmpi ;;
-  *) echo "Can't tell which MPI wrf.exe uses:"; printf '%s\n' "$LIBS"; exit 1 ;;
-esac
+echo "--- cores: $NP"
+
+# Try each launcher with real.exe (about a minute) and keep the first one that really
+# splits the work across all the cores. (Guessing from library names failed twice.)
+ntasks() {   # prints X*Y from "Ntasks in X  a , ntasks in Y  b", or 0
+  awk '/Ntasks in X/ && !n {gsub(/,/," "); for(i=1;i<=NF;i++){if($i=="X")x=$(i+1); if($i=="Y")y=$(i+1)}; n=1} END{print (x*y)+0}' rsl.error.0000 2>/dev/null || echo 0
+}
+CANDS=""
+for c in mpiexec.mpich mpirun.mpich mpiexec.hydra mpirun.openmpi mpiexec.openmpi mpiexec mpirun; do
+  P=$(command -v $c 2>/dev/null || true)
+  [ -n "$P" ] || continue
+  R_=$(readlink -f "$P"); case " $CANDS " in *" $R_ "*) continue ;; esac   # skip duplicates (symlinks)
+  CANDS="$CANDS $R_"
+done
+echo "--- launchers to try:$CANDS"
 MPIRUN=""
-if [ "$KIND" = mpich ]; then
-  for c in mpiexec.mpich mpirun.mpich mpiexec.hydra; do
-    if command -v $c >/dev/null 2>&1; then MPIRUN="$(command -v $c) -np $NP"; break; fi
-  done
-else
-  for c in mpirun.openmpi mpiexec.openmpi orterun; do
-    if command -v $c >/dev/null 2>&1; then MPIRUN="$(command -v $c) --oversubscribe -np $NP"; break; fi
-  done
-fi
+for L in $CANDS; do
+  case "$L" in *openmpi*|*orterun*) OPT="--oversubscribe" ;; *) OPT="" ;; esac
+  rm -f rsl.* wrfinput_d0* wrfbdy_d01
+  timeout 900 $L $OPT -np $NP ./real.exe > real.out 2>&1 || true
+  N=$(ntasks)
+  OK=no; grep -q "SUCCESS COMPLETE REAL_EM" rsl.error.0000 2>/dev/null && OK=yes
+  echo "  $L: real.exe ran as $N task(s), finished: $OK"
+  if [ "$N" -eq "$NP" ] && [ "$OK" = yes ]; then MPIRUN="$L $OPT -np $NP"; break; fi
+  [ "$NP" -eq 1 ] && [ "$OK" = yes ] && { MPIRUN="$L -np 1"; break; }
+done
 if [ -z "$MPIRUN" ]; then
-  echo "No $KIND launcher found - falling back to plain mpirun"
-  MPIRUN="$(command -v mpirun) -np $NP"
+  echo "No launcher ran real.exe on all $NP cores. Last real.exe output:"; tail -20 real.out
+  tail -20 rsl.error.0000 2>/dev/null || true
+  exit 1
 fi
-echo "wrf.exe was built with: $KIND"
 echo "MPI launcher: $MPIRUN"
-rm -f rsl.*
-$MPIRUN ./real.exe > real.out 2>&1 || true
-cat real.out | tail -20
-[ -f rsl.error.0000 ] || { echo "real.exe wrote no rsl files - the launcher didn't start it (see above)"; exit 1; }
-grep -m1 "Ntasks in X" rsl.error.0000 || true
-grep -q "SUCCESS COMPLETE REAL_EM" rsl.error.0000 || { tail -40 rsl.error.0000; exit 1; }
 cp rsl.error.0000 real.rsl
 
 T0=$(date +%s)
@@ -119,8 +124,8 @@ $MPIRUN ./wrf.exe &
 WPID=$!
 # Fail fast if WRF did not split the work across the cores
 sleep 90
-if grep -q "Ntasks in X *1 *, *ntasks in Y *1" rsl.error.0000 2>/dev/null && [ "$NP" -gt 1 ]; then
-  echo "WRF is running on 1 core only - stopping so we don't waste hours"; kill $WPID; sleep 5; exit 1
+if [ -f rsl.error.0000 ] && [ "$(ntasks)" -ne "$NP" ] && [ "$NP" -gt 1 ]; then
+  echo "WRF is running as $(ntasks) task(s), not $NP - stopping so we don't waste hours"; kill $WPID; sleep 5; exit 1
 fi
 grep -m1 "Ntasks in X" rsl.error.0000 || true
 wait $WPID || true
