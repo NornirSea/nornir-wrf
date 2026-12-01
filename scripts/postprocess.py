@@ -15,6 +15,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 RUN, DAY, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
+SRC = (sys.argv[4] if len(sys.argv) > 4 else "gfs").upper()
 HOB = ZoneInfo("Australia/Hobart")
 KN = 1.943844
 
@@ -75,6 +76,7 @@ with open(os.path.join(OUT, "points.csv"), "w", newline="") as fh:
 # Summary: the spot the boat was at this morning, plus Hobart, on the chosen day
 day = dt.date.fromisoformat(DAY)
 with open(os.path.join(OUT, "summary.txt"), "w") as fh:
+    fh.write(f"WRF 1 km, started from {SRC}" + (" (contains modified ECMWF data, CC-BY-4.0)" if SRC == "ECMWF" else "") + "\n")
     for spot in (POINTS[0][0], POINTS[4][0], POINTS[9][0], POINTS[7][0]):
         fh.write(f"\n{spot}\n  time   kn  from\n")
         for r in rows:
@@ -105,7 +107,7 @@ for tl, ue, ve, spd in frames:
         if box[0] <= lo <= box[1] and box[2] <= la <= box[3]:
             ax.plot(lo, la, "o", ms=3, mfc="w", mec="k")
     ax.set_aspect(1 / np.cos(np.radians(-43)))
-    ax.set_title(f"WRF 1 km wind at 10 m  -  {tl:%a %d %b %H:%M} Hobart")
+    ax.set_title(f"WRF 1 km ({SRC} start) wind at 10 m  -  {tl:%a %d %b %H:%M} Hobart")
     fig.colorbar(cf, ax=ax, shrink=0.7, label="knots")
     fig.tight_layout()
     fig.savefig(os.path.join(OUT, "maps", f"derwent_{tl:%m%d_%H%M}.png"))
