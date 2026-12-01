@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compile WRF 4.6.1 (dmpar, gfortran) and WPS 4.6.0 on Ubuntu 24.04.
+# Compile WRF 4.6.1 (smpar = OpenMP threads, gfortran, basic nesting) and WPS 4.6.0 on Ubuntu 24.04.
 # Result goes to ~/wrfbin (cached by the workflow so this runs only once).
 set -euo pipefail
 B=$HOME/build
@@ -37,11 +37,14 @@ if [ -d "$B/jasper/lib64" ]; then export JASPERLIB=$B/jasper/lib64; else export 
 echo "=== Building WRF (about 25 min) ==="
 git clone -q --depth 1 --branch v4.6.1 --recurse-submodules https://github.com/wrf-model/WRF.git
 cd WRF
-printf '34\n1\n' | ./configure > configure.log 2>&1 || { cat configure.log; exit 1; }
-# Ubuntu's MPI compiler wrappers switch on link-time optimisation (-flto), which
-# breaks WRF's static libraries ("undefined reference to __module_optional_input...").
-# Turn it off for everything WRF compiles and links.
-echo "mpif90 wrapper: $(mpif90 -show)"
+# 33 = smpar (shared memory, OpenMP) with gfortran; 1 = basic nesting (the default for
+# smpar is NO nesting, which would break our 3 domains). No MPI: on the GitHub runner
+# MPI kept starting separate single-core copies.
+printf '33\n1\n' | ./configure > configure.log 2>&1 || { cat configure.log; exit 1; }
+grep -q "Nesting option: 1" configure.wrf || { echo "configure didn't switch on nesting"; exit 1; }
+grep -q -- "-fopenmp" configure.wrf || { echo "configure didn't switch on OpenMP"; exit 1; }
+# Ubuntu's compilers can switch on link-time optimisation (-flto), which breaks WRF's
+# static libraries ("undefined reference to __module_optional_input..."). Turn it off.
 sed -i -E 's/^(DM_FC[[:space:]]*=.*)$/\1 -fno-lto/; s/^(DM_CC[[:space:]]*=.*)$/\1 -fno-lto/; s/^(SFC[[:space:]]*=.*)$/\1 -fno-lto/; s/^(SCC[[:space:]]*=.*)$/\1 -fno-lto/; s/^(CCOMP[[:space:]]*=.*)$/\1 -fno-lto/' configure.wrf
 grep -E '^(DM_FC|DM_CC|SFC|SCC|CCOMP)[[:space:]]*=' configure.wrf
 ./compile -j "$NP" em_real > compile.log 2>&1 || true
@@ -56,6 +59,9 @@ git clone -q --depth 1 --branch v4.6.0 https://github.com/wrf-model/WPS.git
 cd WPS
 export WRF_DIR=$B/WRF
 printf '1\n' | ./configure > configure.log 2>&1 || { cat configure.log; exit 1; }
+# WPS links WRF's I/O libraries, which were compiled with OpenMP
+sed -i -E 's/^(LDFLAGS[[:space:]]*=.*)$/\1 -fopenmp/' configure.wps
+grep -E '^LDFLAGS' configure.wps
 ./compile > compile.log 2>&1 || true
 for e in geogrid ungrib metgrid; do
   if [ ! -e "$e.exe" ]; then
