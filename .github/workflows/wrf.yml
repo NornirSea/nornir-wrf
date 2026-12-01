@@ -50,7 +50,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/wrfbin
-          key: wrfbin-wrf4.6.1-wps4.6.0-noble-v1
+          key: wrfbin-wrf4.6.1-wps4.6.0-noble-smpar-v2
 
       - name: Compile WRF and WPS (first run only, about 45 min)
         if: steps.bin.outputs.cache-hit != 'true'
@@ -61,7 +61,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/wrfbin
-          key: wrfbin-wrf4.6.1-wps4.6.0-noble-v1
+          key: wrfbin-wrf4.6.1-wps4.6.0-noble-smpar-v2
 
       # ---- Terrain / land-use grids (made once per domain layout) ----
       - name: Restore geography
@@ -101,7 +101,7 @@ jobs:
           mkdir -p out/logs
           cp ~/run/wps/*.log out/logs/ 2>/dev/null || true
           cp ~/geo_work/geogrid.log out/logs/ 2>/dev/null || true
-          cp ~/run/wrf/rsl.error.0000 ~/run/wrf/real.rsl ~/run/wrf/real.out ~/run/wrf/namelist.input out/logs/ 2>/dev/null || true
+          cp ~/run/wrf/rsl.error.0000 ~/run/wrf/real.rsl ~/run/wrf/real.out ~/run/wrf/real.rsl ~/run/wrf/wrf.out ~/run/wrf/namelist.input out/logs/ 2>/dev/null || true
           cp ~/run_wrf.log out/logs/ 2>/dev/null || true
           cp ~/build/WRF/compile.log out/logs/wrf_compile.log 2>/dev/null || true
           cp ~/build/WPS/compile.log out/logs/wps_compile.log 2>/dev/null || true
