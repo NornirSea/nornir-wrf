@@ -12,7 +12,7 @@ CYC, RH, OUT = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 RESOL = sys.argv[4] if len(sys.argv) > 4 else "0p25"
 T0 = dt.datetime.strptime(CYC, "%Y%m%d%H")
 STEPS = list(range(0, RH + 1, 3))
-PLEVS = [1000, 925, 850, 700, 600, 500, 400, 300, 250, 200, 150, 100, 50, 10]
+PLEVS = [1000, 925, 850, 700, 600, 500, 400, 300, 250, 200, 150, 100, 50]   # WRF top is 50 hPa
 BOX = dict(n=-30.0, s=-52.0, w=134.0, e=162.0)   # comfortably around the 9 km domain
 os.makedirs(OUT, exist_ok=True)
 G = 9.80665
@@ -22,25 +22,35 @@ G = 9.80665
 def download(work):
     from ecmwf.opendata import Client
     last = None
+    date, time = T0.strftime("%Y%m%d"), T0.hour
     for src in ("aws", "ecmwf", "azure", "google"):
         try:
             c = Client(source=src, model="ifs", resol=RESOL)
-            date, time = T0.strftime("%Y%m%d"), T0.hour
+            # essential: without these there is no run
             c.retrieve(date=date, time=time, step=STEPS, type="fc", stream="oper", levtype="pl",
                        levelist=PLEVS, param=["gh", "t", "u", "v", "r"], target=f"{work}/pl.grib2")
             c.retrieve(date=date, time=time, step=STEPS, type="fc", stream="oper", levtype="sfc",
                        param=["sp", "msl", "2t", "2d", "10u", "10v", "skt", "lsm", "sd"],
                        target=f"{work}/sfc.grib2")
-            c.retrieve(date=date, time=time, step=STEPS, type="fc", stream="oper", levtype="sol",
-                       levelist=[1, 2, 3, 4], param=["sot", "vsw"], target=f"{work}/sol.grib2")
-            c.retrieve(date=date, time=time, step=0, type="fc", stream="oper", levtype="sfc",
-                       param=["z"], target=f"{work}/orog.grib2")
             print("downloaded from", src)
-            return
+            break
         except Exception as e:
             print(f"source {src} failed: {e}")
             last = e
-    raise SystemExit(f"ECMWF download failed: {last}")
+    else:
+        raise SystemExit(f"ECMWF download failed: {last}")
+    # optional: soil layers (one at a time, keep whatever exists) and terrain height
+    for lv in (1, 2, 3, 4):
+        try:
+            c.retrieve(date=date, time=time, step=STEPS, type="fc", stream="oper", levtype="sol",
+                       levelist=[lv], param=["sot", "vsw"], target=f"{work}/sol{lv}.grib2")
+        except Exception as e:
+            print(f"soil layer {lv} not available ({e}) - carrying on without it")
+    try:
+        c.retrieve(date=date, time=time, step=0, type="fc", stream="oper", levtype="sfc",
+                   param=["z"], target=f"{work}/orog.grib2")
+    except Exception as e:
+        print(f"terrain height not available ({e}) - carrying on without it")
 
 
 # ---------------------------------------------------------------- read GRIB
@@ -99,6 +109,15 @@ def write_field(fh, hdate, field, units, desc, xlvl, data, grid):
     rec(fh, np.ascontiguousarray(data, dtype=">f4").tobytes())     # (ny, nx) C order = Fortran (nx, ny)
 
 
+def pick(d, name, step):
+    """Single-level field by name and step, whatever level number ECMWF gave it
+    (2 m fields come as level 2, 10 m winds as level 10, the rest as 0)."""
+    hits = [v for (n, lev, st), v in d.items() if n == name and st == step]
+    if not hits:
+        raise SystemExit(f"ECMWF field {name} missing at step {step}")
+    return hits[0]
+
+
 def rh_from_dew(t, td):
     es = lambda x: 6.112 * np.exp(17.67 * (x - 273.15) / (x - 29.65))
     return np.clip(100.0 * es(td) / es(t), 0, 100)
@@ -110,13 +129,23 @@ def main():
     download(work)
     pl, grid = read(f"{work}/pl.grib2")
     sf, g2 = read(f"{work}/sfc.grib2")
-    so, g3 = read(f"{work}/sol.grib2")
-    og, g4 = read(f"{work}/orog.grib2")
-    for g in (g2, g3, g4):
-        assert g[4] == grid[4], "surface/pressure grids differ"
+    assert g2[4] == grid[4], "surface/pressure grids differ"
+    so = {}
+    for lv in (1, 2, 3, 4):
+        f = f"{work}/sol{lv}.grib2"
+        if os.path.exists(f) and os.path.getsize(f) > 0:
+            d, g = read(f)
+            assert g[4] == grid[4], "soil/pressure grids differ"
+            so.update({("sot" if k[0] == "sot" else "vsw", lv, k[2]): v for k, v in d.items()})
+    soilhgt = None
+    f = f"{work}/orog.grib2"
+    if os.path.exists(f) and os.path.getsize(f) > 0:
+        og, g = read(f)
+        assert g[4] == grid[4], "terrain/pressure grids differ"
+        soilhgt = pick(og, "z", 0) / G
     print("grid SW corner", grid[:2], "spacing", grid[2:4], "size", grid[4])
-    soilhgt = og[("z", 0, 0)] / G
-    layers = ["000007", "007028", "028100", "100289"]
+    print("soil layers:", sorted({k[1] for k in so}) or "none", "| terrain height:", "yes" if soilhgt is not None else "no")
+    layers = {1: "000007", 2: "007028", 3: "028100", 4: "100289"}
 
     for step in STEPS:
         t = T0 + dt.timedelta(hours=step)
@@ -130,7 +159,7 @@ def main():
                 write_field(fh, hdate, "VV", "m s-1", "V", pa, pl[("v", p, step)], grid)
                 write_field(fh, hdate, "RH", "%", "Relative humidity", pa, np.clip(pl[("r", p, step)], 0, 100), grid)
                 write_field(fh, hdate, "GHT", "m", "Height", pa, pl[("gh", p, step)], grid)
-            s = lambda n: sf[(n, 0, step)]
+            s = lambda n: pick(sf, n, step)
             write_field(fh, hdate, "TT", "K", "Temperature at 2 m", 200100, s("2t"), grid)
             write_field(fh, hdate, "RH", "%", "Relative humidity at 2 m", 200100, rh_from_dew(s("2t"), s("2d")), grid)
             write_field(fh, hdate, "UU", "m s-1", "U at 10 m", 200100, s("10u"), grid)
@@ -140,12 +169,14 @@ def main():
             write_field(fh, hdate, "SKINTEMP", "K", "Skin temperature", 200100, s("skt"), grid)
             lsm = (s("lsm") > 0.5).astype(np.float32)
             write_field(fh, hdate, "LANDSEA", "proprtn", "Land/Sea flag", 200100, lsm, grid)
-            write_field(fh, hdate, "SOILHGT", "m", "Terrain field of source analysis", 200100, soilhgt, grid)
+            if soilhgt is not None:
+                write_field(fh, hdate, "SOILHGT", "m", "Terrain field of source analysis", 200100, soilhgt, grid)
             write_field(fh, hdate, "SEAICE", "proprtn", "Ice flag", 200100, np.zeros_like(lsm), grid)
             write_field(fh, hdate, "SNOW", "kg m-2", "Water equivalent snow depth", 200100, s("sd") * 1000.0, grid)
-            for k, lay in enumerate(layers, start=1):
-                write_field(fh, hdate, "ST" + lay, "K", f"Soil temperature {lay}", 200100, so[("sot", k, step)], grid)
-                write_field(fh, hdate, "SM" + lay, "m3 m-3", f"Soil moisture {lay}", 200100, so[("vsw", k, step)], grid)
+            for k, lay in layers.items():
+                if ("sot", k, step) in so and ("vsw", k, step) in so:
+                    write_field(fh, hdate, "ST" + lay, "K", f"Soil temperature {lay}", 200100, so[("sot", k, step)], grid)
+                    write_field(fh, hdate, "SM" + lay, "m3 m-3", f"Soil moisture {lay}", 200100, so[("vsw", k, step)], grid)
         print("wrote", fn)
 
 
