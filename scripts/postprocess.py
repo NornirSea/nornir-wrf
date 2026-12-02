@@ -4,15 +4,20 @@
   out/summary.txt       quick table for the upper Derwent and Hobart
   out/maps/*.png        hourly wind maps of the Derwent, 5am-9pm
   out/wrf_d03_surface.nc  surface fields, for feeding WindNinja later
-Usage: postprocess.py <wrf_run_dir> <YYYY-MM-DD> <out_dir>
+Usage: postprocess.py <wrf_run_dir | wrf_d03_surface.nc> <YYYY-MM-DD> <out_dir> [gfs|ecmwf]
+Spots on the water use the nearest WATER cell (the upper Derwent is only 1-2 cells wide
+at 1 km, so the plain nearest cell is often land). Stations use the nearest cell.
 """
 import sys, os, glob, csv, subprocess, datetime as dt
 from zoneinfo import ZoneInfo
 import numpy as np
 from netCDF4 import Dataset
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+except ImportError:
+    plt = None
 
 RUN, DAY, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
 SRC = (sys.argv[4] if len(sys.argv) > 4 else "gfs").upper()
@@ -35,7 +40,13 @@ POINTS = [
 ]
 
 os.makedirs(os.path.join(OUT, "maps"), exist_ok=True)
-files = sorted(glob.glob(os.path.join(RUN, "wrfout_d03_*")))
+if os.path.isdir(RUN):
+    files = sorted(glob.glob(os.path.join(RUN, "wrfout_d03_*")))
+    steps = [(f, 0) for f in files]
+else:                                   # one merged file with all the hours
+    files = [RUN] if os.path.exists(RUN) else []
+    with Dataset(RUN) as d:
+        steps = [(RUN, k) for k in range(d["Times"].shape[0])]
 if not files:
     sys.exit("no wrfout_d03 files found")
 
@@ -43,23 +54,36 @@ with Dataset(files[0]) as d:
     lat = d["XLAT"][0].astype(float); lon = d["XLONG"][0].astype(float)
     land = d["LANDMASK"][0].astype(float); hgt = d["HGT"][0].astype(float)
 
-def nearest(la, lo):
-    k = np.argmin((lat - la) ** 2 + ((lon - lo) * np.cos(np.radians(la))) ** 2)
-    return np.unravel_index(k, lat.shape)
+def dist_km(la, lo):
+    return 111.2 * np.hypot(lat - la, (lon - lo) * np.cos(np.radians(la)))
 
-idx = [(n, nearest(la, lo)) for n, la, lo in POINTS]
+def nearest(la, lo, water):
+    dk = dist_km(la, lo)
+    if water:
+        dw = np.where(land < 0.5, dk, np.inf)
+        if np.isfinite(dw).any() and dw.min() <= 3.0:     # nearest water cell within 3 km
+            dk = dw
+    k = np.argmin(dk)
+    j, i = np.unravel_index(k, lat.shape)
+    return (j, i), float(dk[j, i])
+
+idx = []
+for n, la, lo in POINTS:
+    (j, i), off = nearest(la, lo, water="(station)" not in n)
+    idx.append((n, (j, i)))
+    print(f"{n:38s} cell {j:3d},{i:3d}  {'water' if land[j, i] < 0.5 else 'LAND '}  {off:.1f} km from the spot")
 
 rows, frames = [], []
-for f in files:
+for f, k in steps:
     with Dataset(f) as d:
-        t = d["Times"][0].tobytes().decode().replace("_", " ")
+        t = d["Times"][k].tobytes().decode().replace("_", " ")
         tu = dt.datetime.strptime(t, "%Y-%m-%d %H:%M:%S").replace(tzinfo=dt.timezone.utc)
-        u, v = d["U10"][0].astype(float), d["V10"][0].astype(float)
-        ca = d["COSALPHA"][0] if "COSALPHA" in d.variables else 1.0
-        sa = d["SINALPHA"][0] if "SINALPHA" in d.variables else 0.0
+        u, v = d["U10"][k].astype(float), d["V10"][k].astype(float)
+        ca = d["COSALPHA"][k] if "COSALPHA" in d.variables else 1.0
+        sa = d["SINALPHA"][k] if "SINALPHA" in d.variables else 0.0
         ue, ve = u * ca - v * sa, v * ca + u * sa
-        t2 = d["T2"][0].astype(float) - 273.15
-        pbl = d["PBLH"][0].astype(float) if "PBLH" in d.variables else np.full_like(t2, np.nan)
+        t2 = d["T2"][k].astype(float) - 273.15
+        pbl = d["PBLH"][k].astype(float) if "PBLH" in d.variables else np.full_like(t2, np.nan)
     tl = tu.astimezone(HOB)
     spd = np.hypot(ue, ve) * KN
     dirn = (np.degrees(np.arctan2(-ue, -ve)) + 360) % 360
@@ -92,7 +116,7 @@ sel = (lon >= box[0]) & (lon <= box[1]) & (lat >= box[2]) & (lat <= box[3])
 jj, ii = np.where(sel)
 js, is_ = slice(jj.min(), jj.max() + 1), slice(ii.min(), ii.max() + 1)
 levels = np.arange(0, 32, 2)
-for tl, ue, ve, spd in frames:
+for tl, ue, ve, spd in (frames if plt is not None else []):
     if tl.date() != day or not (5 <= tl.hour <= 21):
         continue
     fig, ax = plt.subplots(figsize=(7, 7.6), dpi=110)
@@ -116,6 +140,8 @@ for tl, ue, ve, spd in frames:
 # Surface-only copy of d03 for WindNinja (small enough to download)
 keep = "Times,XLAT,XLONG,U10,V10,T2,Q2,PSFC,HGT,LANDMASK,COSALPHA,SINALPHA,PBLH,HFX,UST,QCLOUD"
 try:
+    if not os.path.isdir(RUN):
+        raise RuntimeError("already a merged file")
     subprocess.run(["ncrcat", "-O", "-v", keep] + files + [os.path.join(OUT, "wrf_d03_surface.nc")], check=True)
 except Exception as e:
     print("surface subset skipped:", e)
