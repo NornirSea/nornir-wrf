@@ -10,11 +10,11 @@ on:
       source:
         description: "Starting forecast"
         required: true
-        default: "gfs"
+        default: "ecmwf"
         type: choice
         options:
-          - gfs
           - ecmwf
+          - gfs
       run_hours:
         description: "Hours to run from 11pm the night before (30 covers the whole day)"
         required: true
